@@ -21,6 +21,24 @@ launcher. It runs in the launcher's built-in terminal.
 - **This Cardputer:** IPs, account, key expiry, connect/disconnect, exit node, LAN access.
 - No Tailscale yet? Press Enter to install it with the official script.
 
+## Keys
+
+Under Gh0st OS the last row works like
+[Gh0st OS](https://github.com/therezor/CardPuterZeroOS/blob/main/docs/design.md#the-action-bar)'s
+action bar: the screen sits right over the number row, so each action is a word right above the key
+that runs it, at any text size. In the stock launcher the letter keys below are the way.
+
+| Key | Action |
+|---|---|
+| 4 | back |
+| 5, 6, 7 | the actions written above them: SSH / Copy / Find in the list, SSH / Add key / Ping on a device, On-Off / Exit node / Log out on This device, No / Yes in a question |
+| 8 (≡) | the menu: every action, with its letter |
+| F / X, Enter | move, open the device's actions |
+
+While you type (the filter, the SSH user and port) the digits type, and the last row shows the
+keys instead. The letter keys still work: `s` ssh, `k` add key, `K` show key, `y` copy, `p` ping,
+`i` details, `m` this device, `l` log in, `/` filter, `?` help, `q` quit.
+
 ## Install
 
 From the CardputerZero app store, or build the package on the device:

@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 
 import qr
 
-VERSION = '1.3.1'
+VERSION = '1.4.0'
 SOCK = os.environ.get('CZ_TS_SOCKET', '/var/run/tailscale/tailscaled.sock')
 CONFIG_DIR = Path.home() / '.config/cz-peers'
 HOSTS_FILE = CONFIG_DIR / 'hosts.json'
@@ -953,6 +953,40 @@ def footer(hints):
     return row
 
 
+# The screen sits right over the number row, so the last row works as Gh0st OS's action bar: each action
+# is a word over the key that runs it. 4 goes back, 5 6 7 are the page's actions, 8 opens the menu.
+# Enter and Esc get no word: everyone knows them. While typing, the digits type and the row shows hints.
+SOFTKEY_X = (49, 105, 161, 217, 273)   # centres of keys 4 to 8 on the 320 px screen
+SOFTKEYS = {'4': 0, '5': 1, '6': 2, '7': 3, '8': 4}
+MENU_CHIP = '=' if ASCII else '\u2261'
+CHIP_COLOUR = {'main': BLUE, 'danger': RED, 'off': DIM}
+
+
+def chip_bar(width, chips, keep=0):
+    """The bottom row with each chip's word centred over its key, at any text size: the screen is 320 px
+    across however many columns show. chips: (slot, label, style, action), slot 1 to 4 for keys 5 to 8,
+    style '', 'main', 'danger' or 'off'; a label may give shorter forms after '|' for bigger text, and
+    the longest that fits is shown. keep: cells on the left left white (a QR code's).
+    The row stops one cell short: the bottom-right cell is never written."""
+    used = width - 1
+    cells = [(' ', S(WHITE, WHITE) if i < keep else S(MUTED, BAR_BG)) for i in range(used)]
+    room = max(3, 56 * width // 320 - 1)  # one key's width in cells, less a gap
+    for slot, label, style, _ in chips:
+        forms = label.split('|')
+        label = next((f for f in forms if text_width(f) <= room), clip(forms[-1], room))
+        col = round(SOFTKEY_X[slot] * width / 320)
+        start = max(keep, min(used - len(label), col - len(label) // 2))
+        for i, ch in enumerate(label):
+            cells[start + i] = (ch, S(CHIP_COLOUR.get(style, WHITE), BAR_BG, style != 'off'))
+    row = Row(bg=BAR_BG)
+    for ch, style in cells:
+        if row.segs and row.segs[-1][1] == style:
+            row.segs[-1] = (row.segs[-1][0] + ch, style)
+        else:
+            row.segs.append((ch, style))
+    return row
+
+
 class View:
     def __init__(self, app):
         self.app = app
@@ -962,6 +996,14 @@ class View:
 
     def key(self, k):
         pass
+
+    def chips(self):
+        """The page's actions on keys 5 to 8, or None for a page that keeps its own last row."""
+        return []
+
+    def typing(self):
+        """True while the page takes text, digits included: no action bar then."""
+        return False
 
 
 class ScrollText(View):
@@ -1020,6 +1062,10 @@ class HelpView(ScrollText):
 
     def lines(self, w):
         return [
+            ('4', 'back'),
+            ('5 6 7', 'the actions written above them'),
+            ('8', 'menu: every action, with its letter'),
+        ] * GH0ST + [
             ('F / X', 'up / down (arrow keys work too)'),
             ('C / Enter', 'actions for the device'),
             ('Z', 'back (q in the list quits)') if GH0ST else ('Z / Esc', 'back (Esc in the list quits)'),
@@ -1102,6 +1148,10 @@ class DetailsView(ScrollText):
     def hints(self):
         return [('Z', 'back'), ('s', 'ssh'), ('k', 'add key'), ('p', 'ping')]
 
+    def chips(self):
+        act = lambda k: lambda: self.app.node_action(k, self.node)
+        return [(1, 'SSH', '', act('s')), (2, 'Add key|Key', '', act('k')), (3, 'Ping', '', act('p'))]
+
     def key(self, k):
         if k in ('s', 'p', 'y', 'h', 'k'):
             return self.app.node_action(k, self.node)
@@ -1159,6 +1209,14 @@ class SelfView(ScrollText):
         if self.app.model.state in ('NeedsLogin', 'NoState'):
             return [('Z', 'back'), ('l', 'log in'), ('k', 'ssh key')]
         return [('Z', 'back'), ('t', 'on/off'), ('e', 'exit'), ('o', 'logout'), ('k', 'key')]
+
+    def chips(self):
+        state = self.app.model.state
+        if state in ('NeedsLogin', 'NoState'):
+            return [(2, 'Log in|Login', 'main', lambda: self.key('l'))]
+        return [(1, 'Turn off|Off' if state == 'Running' else 'Turn on|On', '', lambda: self.key('t')),
+                (2, 'Exit node|Exit', '', lambda: self.key('e')),
+                (3, 'Log out|Logout|Out', 'danger', lambda: self.key('o'))]
 
     def key(self, k):
         if k in ('k', 'K'):
@@ -1270,6 +1328,9 @@ class LoginView(View):
         rows += [Row()] * (h - 1 - len(rows))
         return rows + [footer(hints)]
 
+    def chips(self):
+        return [(2, 'New link|Link', '', lambda: self.key('r'))]
+
     def key(self, k):
         if k in BACK_KEYS:
             self.app.pop()
@@ -1363,6 +1424,14 @@ class KeyView(View):
             hints = hints[:2]
         return [header('SSH key', more, w)] + rows + [footer(hints)]
 
+    def chips(self):
+        if not self.found:
+            return [] if SSH_HIDDEN else [(2, 'Make key|Make', 'main', self.generate)]
+        out = [(2, 'Copy', '', lambda: self.key('y'))]
+        if self.image:  # 5 would sit on the QR code: the page's actions take 6 and 7
+            out.append((3, 'QR' if self.as_text else 'Text', '', lambda: self.key('t')))
+        return out
+
     def key(self, k):
         if k in BACK_KEYS:
             self.app.pop()
@@ -1436,6 +1505,9 @@ class ConfirmView(View):
         rows += [Row()] * (h - 1 - len(rows))
         return rows + [footer([('y', 'yes'), ('n', 'no')])]
 
+    def chips(self):
+        return [(1, 'No', '', lambda: self.key('n')), (3, 'Yes', 'main', lambda: self.key('y'))]
+
     def key(self, k):
         if k in ('y', 'Y', 'ENTER'):
             self.app.pop()
@@ -1480,6 +1552,9 @@ class SetupView(View):
         rows += [Row()] + [text_row(' ' + line, DIM) for line in wrap(self.why, w - 2)]
         rows = rows[:h - 1] + [Row()] * max(0, h - 1 - len(rows))
         return rows + [footer([('Z', 'back')] + ([('y', 'copy again')] if self.copied else []))]
+
+    def chips(self):
+        return [(2, 'Copy', '', lambda: self.key('y'))] if self.copied else []
 
     def key(self, k):
         if k in BACK_KEYS or k in OK_KEYS:
@@ -1529,6 +1604,9 @@ class SSHPrompt(View):
                 rows.append(text_row('  Tailscale SSH: no key needed', BLUE))
         rows = rows[:h - 1] + [Row()] * max(0, h - 1 - len(rows))
         return rows + [footer([('Enter', 'add key' if self.install else 'connect'), ('Tab', 'field'), ('Esc', 'back')])]
+
+    def typing(self):
+        return True
 
     def key(self, k):
         field = self.fields[self.focus]
@@ -1606,6 +1684,9 @@ class PingView(View):
         return ([header('Ping ' + self.node.name, 'running' if running else '', w)] + rows[-body_h:]
                 + [Row()] * max(0, body_h - len(rows)) + [footer([('Z', 'back'), ('r', 'again')])])
 
+    def chips(self):
+        return [(2, 'Again', '', self.start)]
+
     def key(self, k):
         if k in BACK_KEYS:
             self.stop()
@@ -1671,7 +1752,8 @@ class ListView(View):
         top.add(pad(right, room, right=True) + ' ', S(MUTED, BAR_BG))
         rows = [top]
 
-        body_h = h - 2
+        filtered = self.filter.text and not self.filter.active
+        body_h = h - 3 if filtered else h - 2  # a filter keeps its bar above the action bar
         peers = self.visible()
         cur = self.current()
         if self.sel < self.top:
@@ -1710,17 +1792,30 @@ class ListView(View):
             lcol = YELLOW if p.exit_node or link.startswith('relay') else GREEN if link == 'direct' else MUTED if p.online else DIM
             row.add(' ' + pad(link, link_w, right=True), S(lcol, bg))
             rows.append(row)
-        rows += [Row()] * (h - 1 - len(rows))
+        rows += [Row()] * (body_h + 1 - len(rows))
+        rows = rows[:body_h + 1]
 
         if self.filter.active or self.filter.text:
             bar = Row(bg=BAR_BG)
             bar.add(' / ', S(YELLOW, BAR_BG, True))
             bar.add(self.filter.text + ('_' if self.filter.active else ''), S(WHITE, BAR_BG))
             bar.add('  %d match' % len(peers), S(MUTED, BAR_BG))
+            if self.filter.active:
+                bar.add('  Enter done', S(DIM, BAR_BG))
             rows.append(bar)
-        else:
+        if not self.filter.active:
             rows.append(footer([('C', 'menu'), ('s', 'ssh'), ('y', 'copy'), ('m', 'me'), ('?', 'help')]))
         return rows
+
+    def typing(self):
+        return self.filter.active
+
+    def chips(self):
+        out = [(4, MENU_CHIP, '', self.app.app_menu)]
+        if self.current():
+            out = [(1, 'SSH', '', lambda: self.key('s')), (2, 'Copy', '', lambda: self.key('y')),
+                   (3, 'Find', '', lambda: self.key('/'))] + out
+        return out
 
     def key(self, k):
         f = self.filter
@@ -1845,6 +1940,41 @@ class App:
             self.refresh_event.clear()
 
     # -- actions
+    def app_menu(self):
+        """8: every action of the list, with the letter that also runs it."""
+        st = self.model.state
+
+        def then(f):
+            return lambda: (self.pop(), f())
+        items = [('This device', then(lambda: self.push(SelfView(self))), 'm'),
+                 ('SSH key (QR)', then(lambda: self.push(KeyView(self))), 'K')]
+        if st == 'NeedsLogin':
+            items.append(('Log in', then(self.login), 'l'))
+        elif st in ('Running', 'Stopped', 'Starting'):
+            items.append(('Turn off' if st == 'Running' else 'Turn on', then(self.toggle_connection), 't'))
+            items.append(('Exit node', then(self.exit_node_menu), 'e'))
+        items += [('Find a device', then(lambda: setattr(self.list_view.filter, 'active', True)), '/'),
+                  ('Refresh', then(self.refresh_now), 'r'),
+                  ('Help', then(lambda: self.push(HelpView(self))), '?'),
+                  ('Quit Peers', self.quit, 'q')]
+        self.push(MenuView(self, 'Peers', items, VERSION))
+
+    def key(self, k):
+        """A key for the page in front. On a page with an action bar, 4 goes back and 5 to 8 run the
+        actions over them; while it types, the digits are text."""
+        view = self.stack[-1]
+        if GH0ST and k in SOFTKEYS and not view.typing():
+            chips = view.chips()
+            if chips is not None:
+                if k == '4':
+                    view.key('ESC' if len(self.stack) > 1 else 'z')  # the list: clears a filter, never quits
+                    return
+                for slot, _, style, action in chips:
+                    if slot == SOFTKEYS[k] and style != 'off':
+                        action()
+                return
+        view.key(k)
+
     def node_menu(self, node):
         items = [('SSH', lambda: self.node_action('s', node), 's'),
                  ('Install my SSH key', lambda: self.node_action('k', node), 'k'),
@@ -2124,12 +2254,20 @@ class App:
         view = self.stack[-1]
         rows = view.render(w, h)
         rows = (rows + [Row()] * h)[:h]
+        qr = view.QR_COLS if hasattr(view, 'overlay_image') and view.overlay_image() else 0
+        chips = view.chips() if GH0ST and not view.typing() else None
+        if chips is not None:
+            keep = qr if rows[-1].segs and rows[-1].segs[0][1][1] == WHITE else 0  # the QR's white cells
+            rows[-1] = chip_bar(w, chips, keep)
         if self.message:
+            # over the action bar's row it would hide the actions: then on the top row, as in Gh0st OS
             text, colour, until_t = self.message
+            y = 0 if chips is not None else -1
             if time.monotonic() < until_t:
-                rows[-1] = Row([(' ' + text, S(BLACK, colour, True))], colour)
-                if hasattr(view, 'overlay_image') and view.overlay_image():  # keep the QR's white cells
-                    rows[-1].segs.insert(0, (' ' * view.QR_COLS, S(WHITE, WHITE)))
+                white = rows[1 if y == 0 else -1].segs and rows[1 if y == 0 else -1].segs[0][1][1] == WHITE
+                rows[y] = Row([(' ' + text, S(BLACK, colour, True))], colour)
+                if qr and white:  # keep the QR's white cells
+                    rows[y].segs.insert(0, (' ' * qr, S(WHITE, WHITE)))
             else:
                 self.message = None
         out = ['\x1b[?25l']
@@ -2194,7 +2332,7 @@ class App:
                         if k == 'CTRL_C':
                             self.quit()
                             break
-                        self.stack[-1].key(k)
+                        self.key(k)
                         if not self.running:
                             break
         finally:
