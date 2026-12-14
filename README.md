@@ -31,12 +31,13 @@ that runs it, at any text size. In the stock launcher the letter keys below are 
 | Key | Action |
 |---|---|
 | 4 | back |
-| 5, 6, 7 | the actions written above them: SSH / Copy / Find in the list, SSH / Add key / Ping on a device, On-Off / Exit node / Log out on This device, No / Yes in a question |
-| 8 (≡) | the menu: every action, with its letter |
+| 5, 6, 7 | the actions written above them: SSH / Copy / Find in the list, SSH / Add key / Ping on a device, User / Port / Connect before ssh, On-Off / Exit node / Log out on This device, No / Yes in a question |
+| 8 (≡) | the menu: every action, with its letter (in the list, on a device's details, on This device) |
 | F / X, Enter | move, open the device's actions |
+| Del | in an empty filter: back (Esc belongs to the terminal) |
 
-While you type (the filter, the SSH user and port) the digits type, and the last row shows the
-keys instead. The letter keys still work: `s` ssh, `k` add key, `K` show key, `y` copy, `p` ping,
+While you type (the filter, or a field after 5 User or 6 Port) the digits type, and the last row
+shows the keys instead; Enter ends it. Letters type the SSH user name straight away. The letter keys still work: `s` ssh, `k` add key, `K` show key, `y` copy, `p` ping,
 `i` details, `m` this device, `l` log in, `/` filter, `?` help, `q` quit.
 
 ## Install
@@ -56,9 +57,10 @@ can change settings without sudo.
 
 Peers also runs on [Gh0st OS](https://github.com/therezor/CardPuterZeroOS), in its terminal (gh0st-term):
 
-- Esc opens the terminal's own menu there, so `q` quits Peers and `Z` goes back.
+- Esc opens the terminal's own menu there, so `4` (or `Z`) goes back, `q` quits Peers, and in the
+  filter Del on an empty line goes back.
 - In the terminal's Magnify mode (the default) Peers lays itself out in the part of the grid the
-  screen shows. For any text size, switch the terminal to Fit: Esc, then Grid.
+  screen shows, at the terminal's cell size.
 - Gh0st OS runs every app in a sandbox, which hides `~/.ssh` and blocks sudo. SSH with a password
   works. To use SSH keys (`K`, `k`), turn off Isolation for Peers in Settings > Apps.
 - Installing Tailscale, or letting the desktop user change its settings, needs root once. Peers puts

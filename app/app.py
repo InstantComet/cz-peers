@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 
 import qr
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 SOCK = os.environ.get('CZ_TS_SOCKET', '/var/run/tailscale/tailscaled.sock')
 CONFIG_DIR = Path.home() / '.config/cz-peers'
 HOSTS_FILE = CONFIG_DIR / 'hosts.json'
@@ -54,8 +54,8 @@ ME = os.environ.get('USER') or pwd.getpwuid(os.getuid()).pw_name
 GH0ST = os.environ.get('TERM_PROGRAM') == 'gh0st-term'
 # The most of gh0st-term's grid the 320x170 panel shows: Terminus 12 is 53x12 with the top bar, 53x14
 # without. A bigger grid is its Magnify mode, where the panel shows a part of it that follows the cursor.
-GH0ST_FIT = (53, 12)
 GH0ST_FIT_MAX = (53, 14)
+GH0ST_PANEL = (320, 144)  # the panel in px under the top bar
 
 # ---------------------------------------------------------------- styling --
 WHITE, MUTED, DIM = (255, 255, 255), (167, 176, 187), (100, 108, 118)
@@ -873,8 +873,11 @@ class Terminal:
     @staticmethod
     def size():
         w, h = Terminal.grid()
-        if Terminal.magnified():  # lay out in the top left part, which the panel shows
-            w, h = min(w, GH0ST_FIT[0]), min(h, GH0ST_FIT[1])
+        if Terminal.magnified():
+            # lay out in the top left part, which the panel shows: as many cells as fit at the
+            # terminal's cell size (Terminus 12 is 6x12 px: 53x12 under the top bar)
+            cw, ch = term_cell((6, 12))
+            w, h = min(w, GH0ST_PANEL[0] // cw), min(h, GH0ST_PANEL[1] // ch)
         return max(w, 20), max(h, 6)
 
     def read_keys(self):
@@ -891,13 +894,14 @@ class Terminal:
             if keys:
                 return keys[0]
 
-    def run_interactive(self, argv, banner, env=None, capture=False):
+    def run_interactive(self, argv, banner, env=None, capture=False, back='Ctrl+C: back to Peers'):
         """Run a program in the plain terminal, then come back. Returns the
         exit code, or (code, stderr text) with capture=True: stderr is then
         still shown as it arrives, and its last 8 KB are kept. Password
-        prompts go to /dev/tty, not stderr, so they are not affected."""
+        prompts go to /dev/tty, not stderr, so they are not affected.
+        back: how to leave it, shown under the banner."""
         self.leave()
-        sys.stdout.write('\x1b[2J\x1b[H' + banner + '\r\n')
+        sys.stdout.write('\x1b[2J\x1b[H' + banner + '\r\n' + ('\x1b[2m%s\x1b[0m\r\n' % back if back else ''))
         sys.stdout.flush()
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)
         err = bytearray()
@@ -959,6 +963,7 @@ def footer(hints):
 SOFTKEY_X = (49, 105, 161, 217, 273)   # centres of keys 4 to 8 on the 320 px screen
 SOFTKEYS = {'4': 0, '5': 1, '6': 2, '7': 3, '8': 4}
 MENU_CHIP = '=' if ASCII else '\u2261'
+BACK_CHIP = '< Back|<' if ASCII else '\u2190 Back|Back|\u2190'
 CHIP_COLOUR = {'main': BLUE, 'danger': RED, 'off': DIM}
 
 
@@ -1065,6 +1070,7 @@ class HelpView(ScrollText):
             ('4', 'back'),
             ('5 6 7', 'the actions written above them'),
             ('8', 'menu: every action, with its letter'),
+            ('Del', 'in an empty filter: back'),
         ] * GH0ST + [
             ('F / X', 'up / down (arrow keys work too)'),
             ('C / Enter', 'actions for the device'),
@@ -1150,7 +1156,8 @@ class DetailsView(ScrollText):
 
     def chips(self):
         act = lambda k: lambda: self.app.node_action(k, self.node)
-        return [(1, 'SSH', '', act('s')), (2, 'Add key|Key', '', act('k')), (3, 'Ping', '', act('p'))]
+        return [(1, 'SSH', '', act('s')), (2, 'Add key|Key', '', act('k')), (3, 'Ping', '', act('p')),
+                (4, MENU_CHIP, '', lambda: self.app.node_menu(self.node, details=False))]
 
     def key(self, k):
         if k in ('s', 'p', 'y', 'h', 'k'):
@@ -1201,8 +1208,9 @@ class SelfView(ScrollText):
         if st.get('Version'):
             out.append(('Version', st['Version'].split('-')[0]))
         found = find_key()
-        out.append(('SSH key', '~/.ssh/%s (k)' % found[0].name if found
-                    else 'none yet (k to make one)', WHITE if found else MUTED))
+        where = MENU_CHIP if GH0ST else 'k'
+        out.append(('SSH key', '~/.ssh/%s (%s)' % (found[0].name, where) if found
+                    else 'none yet (%s to make one)' % where, WHITE if found else MUTED))
         return out
 
     def hints(self):
@@ -1212,11 +1220,26 @@ class SelfView(ScrollText):
 
     def chips(self):
         state = self.app.model.state
+        menu = (4, MENU_CHIP, '', self.menu)
         if state in ('NeedsLogin', 'NoState'):
-            return [(2, 'Log in|Login', 'main', lambda: self.key('l'))]
+            return [(2, 'Log in|Login', 'main', lambda: self.key('l')), menu]
         return [(1, 'Turn off|Off' if state == 'Running' else 'Turn on|On', '', lambda: self.key('t')),
                 (2, 'Exit node|Exit', '', lambda: self.key('e')),
-                (3, 'Log out|Logout|Out', 'danger', lambda: self.key('o'))]
+                (3, 'Log out|Logout|Out', 'danger', lambda: self.key('o')), menu]
+
+    def menu(self):
+        """8: every action of this page, with its letter."""
+        def then(k):
+            return lambda: (self.app.pop(), self.key(k))
+        state = self.app.model.state
+        items = [('SSH key (QR)', then('k'), 'k')]
+        if state in ('NeedsLogin', 'NoState'):
+            items.insert(0, ('Log in', then('l'), 'l'))
+        else:
+            items = [('Turn off' if state == 'Running' else 'Turn on', then('t'), 't'),
+                     ('Exit node', then('e'), 'e')] + items + [('Log out', then('o'), 'o')]
+        items.append(('Refresh', lambda: (self.app.pop(), self.app.refresh_now()), 'r'))
+        self.app.push(MenuView(self.app, 'This device', items))
 
     def key(self, k):
         if k in ('k', 'K'):
@@ -1387,7 +1410,7 @@ class KeyView(View):
                 'This Cardputer has no SSH key yet, so ssh can only log in with passwords.', w - 2)]
             rows.append(Row())
             rows += [text_row(' ' + line, MUTED) for line in wrap(
-                'Press g to make one (ed25519, saved as ~/.ssh/id_ed25519).', w - 2)]
+                'Press %s to make one (ed25519, saved as ~/.ssh/id_ed25519).' % ('6' if GH0ST else 'g'), w - 2)]
             rows = rows[:h - 1] + [Row()] * max(0, h - 1 - len(rows))
             return rows + [footer([('Z', 'back'), ('g', 'make key')])]
         hints = [('Z', 'back'), ('y', 'copy'), ('t', 'text' if not self.as_text else 'QR')]
@@ -1398,7 +1421,7 @@ class KeyView(View):
                      ('', WHITE, False)]
             lines += [(part, MUTED, False) for part in wrap(
                 'Scan for the public key and add it to authorized_keys there. '
-                'Or press k on a device.', rw)]
+                + ('Or Add key on a device.' if GH0ST else 'Or press k on a device.'), rw)]
             lines = lines[:h - 1] + [('', WHITE, False)] * max(0, h - 1 - len(lines))
             rows = []
             for text, colour, bold in lines:
@@ -1428,7 +1451,7 @@ class KeyView(View):
         if not self.found:
             return [] if SSH_HIDDEN else [(2, 'Make key|Make', 'main', self.generate)]
         out = [(2, 'Copy', '', lambda: self.key('y'))]
-        if self.image:  # 5 would sit on the QR code: the page's actions take 6 and 7
+        if self.image:
             out.append((3, 'QR' if self.as_text else 'Text', '', lambda: self.key('t')))
         return out
 
@@ -1577,6 +1600,9 @@ class SSHPrompt(View):
         self.fields = [['User', default_user], ['Port', str(saved.get('port', '22'))]]
         self.focus = 0
         self.fresh = True  # first keystroke replaces the suggested value
+        # Gh0st OS: the action bar runs the page (5 User, 6 Port, 7 Connect); 5 or 6 edits that field,
+        # and only then do the digits type, until Enter. Letters always go into the user name.
+        self.editing = None
 
     def render(self, w, h):
         title = ('Add key to ' if self.install else 'SSH ') + self.node.name
@@ -1584,7 +1610,7 @@ class SSHPrompt(View):
         if not self.install:
             rows.append(Row())
         for i, (label, value) in enumerate(self.fields):
-            focused = i == self.focus
+            focused = i == self.focus and (not GH0ST or self.editing == i)
             row = Row()
             row.add('  ' + pad(label, 6), S(MUTED))
             bg = SEL_BG if focused else BAR_BG
@@ -1603,30 +1629,65 @@ class SSHPrompt(View):
             if self.node.tailscale_ssh:
                 rows.append(text_row('  Tailscale SSH: no key needed', BLUE))
         rows = rows[:h - 1] + [Row()] * max(0, h - 1 - len(rows))
+        if GH0ST:  # only while a field is edited: the action bar stands in otherwise
+            value = self.fields[self.focus][1]
+            return rows + [footer([('Enter', 'OK'), ('Del', 'back' if self.fresh or not value else 'delete')])]
         return rows + [footer([('Enter', 'add key' if self.install else 'connect'), ('Tab', 'field'), ('Esc', 'back')])]
 
     def typing(self):
-        return True
+        return self.editing is not None
+
+    def chips(self):
+        return [(1, 'User', '', lambda: self.edit(0)), (2, 'Port', '', lambda: self.edit(1)),
+                (3, 'Add key|Add' if self.install else 'Connect|Go', 'main', self.submit)]
+
+    def edit(self, i):
+        self.focus = self.editing = i
+        self.fresh = True
+        self.before = self.fields[i][1]
+
+    def submit(self):
+        user, port = self.fields[0][1].strip(), self.fields[1][1].strip() or '22'
+        if not user:
+            self.app.flash('User is empty', RED)
+        elif not port.isdigit():
+            self.app.flash('Port must be a number', RED)
+        else:
+            self.app.pop()
+            if self.install:
+                self.app.install_key(self.node, user, port)
+            else:
+                self.app.ssh(self.node, user, port)
 
     def key(self, k):
+        if GH0ST and self.editing is not None:
+            # 4 types while a field is edited, so leaving must be easy: Enter keeps the new value,
+            # Del before typing anything (or on an empty field) puts the old one back
+            field = self.fields[self.editing]
+            if k in ('ENTER', 'ESC', 'LEFT') or (k == 'BS' and (self.fresh or not field[1])):
+                if k != 'ENTER' and k != 'LEFT':
+                    field[1] = self.before
+                if k == 'ENTER' and not field[1]:
+                    field[1] = self.before
+                self.editing = None  # the action bar is back
+                return True
+        if GH0ST and self.editing is None:
+            if k == 'ENTER':
+                self.submit()
+                return True
+            if k in ('ESC', 'LEFT'):
+                self.app.pop()
+                return True
+            if len(k) == 1 and k.isprintable() and not k.isdigit() and self.focus != 0:
+                self.focus, self.fresh = 0, True  # a letter: the user name
         field = self.fields[self.focus]
-        if k == 'ESC':
+        if k in ('ESC', 'LEFT') or (k == 'BS' and not field[1] and not GH0ST):
             self.app.pop()
         elif k in ('TAB', 'DOWN', 'UP'):
             self.focus = 1 - self.focus
             self.fresh = True
         elif k == 'ENTER':
-            user, port = self.fields[0][1].strip(), self.fields[1][1].strip() or '22'
-            if not user:
-                self.app.flash('User is empty', RED)
-            elif not port.isdigit():
-                self.app.flash('Port must be a number', RED)
-            else:
-                self.app.pop()
-                if self.install:
-                    self.app.install_key(self.node, user, port)
-                else:
-                    self.app.ssh(self.node, user, port)
+            self.submit()
         elif k == 'BS':
             field[1] = '' if self.fresh else field[1][:-1]
             self.fresh = False
@@ -1694,6 +1755,9 @@ class PingView(View):
         elif k == 'r':
             self.start()
         return True
+
+
+GO = '6' if GH0ST else 'Enter'  # what the empty list's message says to press
 
 
 class FilterBar:
@@ -1764,11 +1828,11 @@ class ListView(View):
 
         if not peers:
             if m.error and not tailscale_installed():
-                msg = 'Tailscale is not installed. Press Enter to install it (needs internet, takes a few minutes).'
+                msg = 'Tailscale is not installed. Press %s to install it (needs internet, takes a few minutes).' % GO
             else:
                 msg = m.error or ('No devices match "%s"' % self.filter.text if self.filter.text else
-                                  {'Stopped': 'Tailscale is off. Press t to connect.',
-                                   'NeedsLogin': 'Not logged in. Press Enter to log in with a QR code.',
+                                  {'Stopped': 'Tailscale is off. Press %s to connect.' % ('6' if GH0ST else 't'),
+                                   'NeedsLogin': 'Not logged in. Press %s to log in with a QR code.' % GO,
                                    'NeedsMachineAuth': 'Waiting for an admin to approve this device.',
                                    }.get(state, 'No other devices yet.'))
             rows.append(Row())
@@ -1801,7 +1865,7 @@ class ListView(View):
             bar.add(self.filter.text + ('_' if self.filter.active else ''), S(WHITE, BAR_BG))
             bar.add('  %d match' % len(peers), S(MUTED, BAR_BG))
             if self.filter.active:
-                bar.add('  Enter done', S(DIM, BAR_BG))
+                bar.add('  Enter done' + ('  Del back' if GH0ST and not self.filter.text else ''), S(DIM, BAR_BG))
             rows.append(bar)
         if not self.filter.active:
             rows.append(footer([('C', 'menu'), ('s', 'ssh'), ('y', 'copy'), ('m', 'me'), ('?', 'help')]))
@@ -1812,15 +1876,24 @@ class ListView(View):
 
     def chips(self):
         out = [(4, MENU_CHIP, '', self.app.app_menu)]
+        m = self.app.model
         if self.current():
             out = [(1, 'SSH', '', lambda: self.key('s')), (2, 'Copy', '', lambda: self.key('y')),
                    (3, 'Find', '', lambda: self.key('/'))] + out
+        elif self.filter.text:
+            out.insert(0, (3, 'Find', '', lambda: self.key('/')))
+        elif m.error and not tailscale_installed():
+            out.insert(0, (2, 'Install', 'main', self.app.install_tailscale))
+        elif m.state == 'NeedsLogin':
+            out.insert(0, (2, 'Log in|Login', 'main', self.app.login))
+        elif m.state == 'Stopped':
+            out.insert(0, (2, 'Turn on|On', 'main', self.app.toggle_connection))
         return out
 
     def key(self, k):
         f = self.filter
         if f.active:
-            if k in ('ESC',):
+            if k in ('ESC', 'LEFT') or (k == 'BS' and not f.text):
                 f.active, f.text = False, ''
             elif k == 'ENTER':
                 f.active = False
@@ -1975,13 +2048,15 @@ class App:
                 return
         view.key(k)
 
-    def node_menu(self, node):
+    def node_menu(self, node, details=True):
         items = [('SSH', lambda: self.node_action('s', node), 's'),
                  ('Install my SSH key', lambda: self.node_action('k', node), 'k'),
                  ('Copy IP  ' + node.ip, lambda: self.node_action('y', node), 'y'),
                  ('Ping', lambda: self.node_action('p', node), 'p'),
                  ('Details', lambda: self.node_action('i', node), 'i'),
                  ('Shell here ($IP set)', lambda: self.node_action('h', node), 'h')]
+        if not details:  # opened from the details page
+            items.pop(4)
         if node.ipv6:
             items.insert(2, ('Copy IPv6', lambda: self.copy(node.ipv6), ''))
         if node.dns:
@@ -2008,7 +2083,8 @@ class App:
             self.push(DetailsView(self, node))
         elif k == 'h':
             env = dict(os.environ, IP=node.ip, HOST=node.name)
-            self.term.run_interactive(['bash', '-i'], '\x1b[33m$IP=%s  $HOST=%s\x1b[0m  (exit to go back)' % (node.ip, node.name), env)
+            self.term.run_interactive(['bash', '-i'], '\x1b[33m$IP=%s  $HOST=%s\x1b[0m' % (node.ip, node.name), env,
+                                      back='exit: back to Peers')
         return True
 
     def copy_to_clipboard(self, text):
@@ -2046,6 +2122,7 @@ class App:
         self.remember_host(node, user, port)
         argv = ssh_argv(node, user, port)
         code, err = self.term.run_interactive(argv, '\x1b[33m%s\x1b[0m  %s' % (ssh_shown(node, user, port), node.ip),
+                                              back='Back to Peers: Ctrl+C at the password, exit when logged in',
                                               capture=True)
         if code == 255:
             self.ssh_failed(node, user, port, err)
@@ -2066,7 +2143,8 @@ class App:
             self.flash('Tailscale SSH refused %s: check the tailnet SSH policy' % where, RED, 8)
         elif why == 'denied' and installing:
             self.flash('Wrong password for %s?' % where if takes_password(node, methods)
-                       else '%s takes no passwords: add the key by hand (K)' % node.name, RED, 8)
+                       else '%s takes no passwords: add the key by hand (%s)' % (
+                           node.name, MENU_CHIP + ' SSH key' if GH0ST else 'K'), RED, 8)
         elif why == 'denied' and takes_password(node, methods):
             self.push(ConfirmView(
                 self, 'Key not accepted', '%s did not accept a key from this Cardputer. Add your SSH key '
@@ -2169,7 +2247,7 @@ class App:
                   'tailscale set --operator=%s' % shlex.quote(ME))
         code = self.term.run_interactive(['sudo', 'sh', '-c', script], '\x1b[33mInstalling Tailscale...\x1b[0m')
         if code == 0:
-            self.flash('Installed. Press Enter to log in', GREEN, 6)
+            self.flash('Installed. Press %s to log in' % GO, GREEN, 6)
         else:
             self.flash('Install failed (%d)' % code, RED, 6)
         self.refresh_now()
@@ -2183,7 +2261,8 @@ class App:
         elif self.model.error:
             self.flash(self.model.error, RED, 5)
         else:
-            self.flash('Already logged in (to log out: m, then o)', YELLOW, 5)
+            self.flash('Already logged in (to log out: %s)' % (
+                MENU_CHIP + ', This device, Log out' if GH0ST else 'm, then o'), YELLOW, 5)
 
     def logout(self):
         me = self.model.self_node
@@ -2192,7 +2271,7 @@ class App:
         def work():
             try:
                 localapi('POST', 'logout', timeout=30)
-                self.call_soon(lambda: self.flash('Logged out. Press Enter to log in again', GREEN, 6))
+                self.call_soon(lambda: self.flash('Logged out. Press %s to log in again' % GO, GREEN, 6))
             except (APIError, ValueError) as e:
                 self.call_soon(lambda e=e: self.api_failed(e))
             self.refresh_now()
@@ -2257,12 +2336,18 @@ class App:
         qr = view.QR_COLS if hasattr(view, 'overlay_image') and view.overlay_image() else 0
         chips = view.chips() if GH0ST and not view.typing() else None
         if chips is not None:
-            keep = qr if rows[-1].segs and rows[-1].segs[0][1][1] == WHITE else 0  # the QR's white cells
+            # 4 goes back wherever there is a step to go back to (or a filter to clear): say so over it
+            if len(self.stack) > 1 or self.list_view.filter.text:
+                chips = [(0, BACK_CHIP, '', None)] + chips
+            # the QR code fills the 10 rows at the top; only a screen too short for that leaves the
+            # last row's cells under it white
+            white = rows[-1].segs and rows[-1].segs[0][1][1] == WHITE
+            keep = qr if white and h - 1 < 10 else 0
             rows[-1] = chip_bar(w, chips, keep)
         if self.message:
-            # over the action bar's row it would hide the actions: then on the top row, as in Gh0st OS
+            # under Gh0st OS the last row holds the actions or the typing hints: messages take the top row
             text, colour, until_t = self.message
-            y = 0 if chips is not None else -1
+            y = 0 if GH0ST else -1
             if time.monotonic() < until_t:
                 white = rows[1 if y == 0 else -1].segs and rows[1 if y == 0 else -1].segs[0][1][1] == WHITE
                 rows[y] = Row([(' ' + text, S(BLACK, colour, True))], colour)
@@ -2289,8 +2374,6 @@ class App:
 
     def run(self):
         self.term.enter()
-        if Terminal.magnified():
-            self.flash('Text cut off? Esc, then Grid: Fit', YELLOW, 8)
         signal.signal(signal.SIGWINCH, lambda *_: (setattr(self.term, 'fresh', True), self.wake()))
         signal.signal(signal.SIGTERM, lambda *_: self.quit() or self.wake())
         threading.Thread(target=self._poller, daemon=True).start()
