@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 
 import qr
 
-VERSION = '1.4.1'
+VERSION = '1.4.2'
 SOCK = os.environ.get('CZ_TS_SOCKET', '/var/run/tailscale/tailscaled.sock')
 CONFIG_DIR = Path.home() / '.config/cz-peers'
 HOSTS_FILE = CONFIG_DIR / 'hosts.json'
@@ -61,7 +61,8 @@ GH0ST_PANEL = (320, 144)  # the panel in px under the top bar
 WHITE, MUTED, DIM = (255, 255, 255), (167, 176, 187), (100, 108, 118)
 BLUE, GREEN, YELLOW, RED = (79, 179, 255), (51, 224, 106), (255, 204, 26), (255, 90, 82)
 BLACK, SEL_BG, BAR_BG = (0, 0, 0), (32, 58, 88), (28, 35, 43)
-DOT_ON, DOT_OFF, CURSOR = ('*', '-', '>') if ASCII else ('●', '○', '▸')
+# gh0st-term draws with Terminus, which has no ▸: there the cursor is ►
+DOT_ON, DOT_OFF, CURSOR = ('*', '-', '>') if ASCII else ('●', '○', '►' if GH0ST else '▸')
 TS_SSH_MARK = 'S'  # after a device name: it runs Tailscale SSH
 
 
@@ -90,7 +91,10 @@ def sgr(style):
         if i == 8 and bg == SEL_BG:
             i = 7  # grey is unreadable on the selection blue; use the off-white
         parts.append(str(30 + i if i < 8 else 90 + i - 8))
-    if bg:
+    if bg == WHITE and GH0ST:
+        # the cells under a QR code: pure white like the Sixel image, where palette white is a theme's
+        parts.append('48;2;255;255;255')
+    elif bg:
         i = PALETTE_INDEX[bg]
         parts.append(str(40 + i if i < 8 else 100 + i - 8))
     return '\x1b[' + ';'.join(parts) + 'm'
