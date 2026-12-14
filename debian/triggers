@@ -1,0 +1,2 @@
+# Run postinst (operator for the desktop user) when Tailscale is installed later.
+interest-noawait /usr/bin/tailscale

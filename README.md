@@ -42,9 +42,10 @@ Peers also runs on [Gh0st OS](https://github.com/therezor/CardPuterZeroOS), in i
 - In the terminal's Magnify mode (the default) Peers lays itself out in the part of the grid the
   screen shows. For any text size, switch the terminal to Fit: Esc, then Grid.
 - Gh0st OS runs every app in a sandbox, which hides `~/.ssh` and blocks sudo. SSH with a password
-  works. To use SSH keys (`K`, `k`), turn off Isolation for Peers in Settings > Apps. Making the
-  desktop user Tailscale's operator, or installing Tailscale, then has to be done in Terminal; Peers
-  shows the command.
+  works. To use SSH keys (`K`, `k`), turn off Isolation for Peers in Settings > Apps.
+- Installing Tailscale, or letting the desktop user change its settings, needs root once. Peers puts
+  `cz-peers-setup` on the clipboard: in Terminal press Esc, `p`, Enter, and type your password. The
+  package also sets the operator by itself whenever Tailscale is installed after Peers.
 
 ## How the QR code is shown
 

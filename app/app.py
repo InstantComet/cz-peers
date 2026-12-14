@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 
 import qr
 
-VERSION = '1.3.0'
+VERSION = '1.3.1'
 SOCK = os.environ.get('CZ_TS_SOCKET', '/var/run/tailscale/tailscaled.sock')
 CONFIG_DIR = Path.home() / '.config/cz-peers'
 HOSTS_FILE = CONFIG_DIR / 'hosts.json'
@@ -497,13 +497,11 @@ def sudo_blocked():
 
 SSH_HIDDEN = ssh_dir_hidden()
 SUDO_BLOCKED = sudo_blocked()
-SANDBOX_SSH = ('Gh0st OS runs Peers in a sandbox that hides ~/.ssh, so Peers can\'t use or keep an SSH key: '
-               'a key made here is gone when Peers closes. To use SSH keys, turn off Isolation for Peers in '
-               'Settings > Apps. ssh with a password works either way.')
-
-
-def sandbox_sudo(command):
-    return ('Gh0st OS runs Peers in a sandbox, where sudo does not work. Open Terminal and run:  ' + command)
+SANDBOX_SSH = ('Gh0st OS keeps ~/.ssh away from apps, so SSH keys don\'t work in Peers. ssh with a password '
+               'still does. To use keys: Settings > Apps > Peers, turn Isolation off.')
+# The root steps (install Tailscale, make the user its operator), packaged as one short command for
+# Terminal: the sandbox blocks sudo.
+SETUP_COMMAND = 'cz-peers-setup'
 
 
 def find_key():
@@ -1465,6 +1463,33 @@ class NoticeView(View):
         return True
 
 
+class SetupView(View):
+    """One step the sandbox keeps from Peers: run cz-peers-setup in Terminal. The command is put on the
+    clipboard, so in Terminal it is Esc, p, Enter."""
+    def __init__(self, app, title, why):
+        super().__init__(app)
+        self.title, self.why = title, why
+        self.copied = app.copy_to_clipboard(SETUP_COMMAND)
+
+    def render(self, w, h):
+        # what to do first; why last, where a small screen cuts it
+        rows = [header(self.title, '', w), Row(), text_row(' Open Terminal and run:'),
+                text_row('   ' + SETUP_COMMAND, BLUE, True)]
+        hint = ('Copied: press Esc, p, Enter there. ' if self.copied else '') + 'It asks for your password once.'
+        rows += [text_row(' ' + line, MUTED) for line in wrap(hint, w - 2)]
+        rows += [Row()] + [text_row(' ' + line, DIM) for line in wrap(self.why, w - 2)]
+        rows = rows[:h - 1] + [Row()] * max(0, h - 1 - len(rows))
+        return rows + [footer([('Z', 'back')] + ([('y', 'copy again')] if self.copied else []))]
+
+    def key(self, k):
+        if k in BACK_KEYS or k in OK_KEYS:
+            self.app.pop()
+        elif k in ('y', 'Y'):
+            self.copied = self.app.copy_to_clipboard(SETUP_COMMAND)
+            self.app.flash('Copied ' + SETUP_COMMAND)
+        return True
+
+
 class SSHPrompt(View):
     """User and port for ssh; install=True asks them for installing the key."""
 
@@ -1856,15 +1881,26 @@ class App:
             self.term.run_interactive(['bash', '-i'], '\x1b[33m$IP=%s  $HOST=%s\x1b[0m  (exit to go back)' % (node.ip, node.name), env)
         return True
 
+    def copy_to_clipboard(self, text):
+        """Put text on the clipboard every app shares, where the terminal has one: gh0st-term takes OSC 52."""
+        if not GH0ST:
+            return False
+        self.term.write('\x1b]52;c;%s\x07' % base64.b64encode(text.encode()).decode())
+        return True
+
     def copy(self, text, message=None):
         while len(self.stack) > 1 and isinstance(self.stack[-1], MenuView):
             self.stack.pop()
+        shared = self.copy_to_clipboard(text)
         try:
             CLIP_FILE.parent.mkdir(parents=True, exist_ok=True)
             CLIP_FILE.write_text(text + '\n')
-            self.flash(message or 'Copied %s  (cz-peers-clip)' % text)
+            self.flash(message or 'Copied %s%s' % (text, '' if shared else '  (cz-peers-clip)'))
         except OSError as e:
-            self.flash('Copy failed: %s' % e, RED)
+            if shared:
+                self.flash(message or 'Copied %s' % text)
+            else:
+                self.flash('Copy failed: %s' % e, RED)
 
     def remember_host(self, node, user, port, **extra):
         saved = self.hosts.get(node.name, {})
@@ -1974,8 +2010,8 @@ class App:
 
     def offer_operator_fix(self):
         if SUDO_BLOCKED:
-            self.push(NoticeView(self, 'Permission', 'Tailscale only lets its operator change settings, and %s '
-                                 'is not it yet. ' % ME + sandbox_sudo('sudo tailscale set --operator=' + ME)))
+            self.push(SetupView(self, 'Permission', 'Peers may not change Tailscale settings yet, and the '
+                                'Gh0st OS sandbox keeps it from fixing that itself.'))
             return
         self.push(ConfirmView(
             self, 'Permission', 'Tailscale only lets its operator change settings, and %s is not it yet. '
@@ -1990,8 +2026,8 @@ class App:
 
     def install_tailscale(self):
         if SUDO_BLOCKED:
-            self.push(NoticeView(self, 'Install Tailscale', sandbox_sudo(
-                'curl -fsSL https://tailscale.com/install.sh | sh  then  sudo tailscale set --operator=' + ME)))
+            self.push(SetupView(self, 'Install Tailscale', 'Tailscale is not installed yet, and the Gh0st OS '
+                                'sandbox keeps Peers from installing it.'))
             return
         self.push(ConfirmView(
             self, 'Install Tailscale', 'Download and install Tailscale from tailscale.com (official '

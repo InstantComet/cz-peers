@@ -1,11 +1,18 @@
 #!/bin/sh
 set -e
 # Let the desktop user change Tailscale settings (on/off, exit node) without
-# sudo. Reading status needs nothing. Skipped quietly if Tailscale is absent.
-if [ "$1" = configure ] && command -v tailscale >/dev/null 2>&1; then
-    user=$(getent passwd 1000 | cut -d: -f1)
-    if [ -n "$user" ]; then
-        timeout 10 tailscale set --operator="$user" >/dev/null 2>&1 || true
-    fi
-fi
+# sudo. Reading status needs nothing. Runs at install, and again through the
+# trigger on /usr/bin/tailscale whenever Tailscale is installed later, so
+# Peers never has to ask for sudo (which its sandbox blocks on Gh0st OS).
+# Skipped quietly if Tailscale is absent.
+case "$1" in
+    configure|triggered)
+        if command -v tailscale >/dev/null 2>&1; then
+            user=$(getent passwd 1000 | cut -d: -f1)
+            if [ -n "$user" ]; then
+                timeout 10 tailscale set --operator="$user" >/dev/null 2>&1 || true
+            fi
+        fi
+        ;;
+esac
 exit 0
