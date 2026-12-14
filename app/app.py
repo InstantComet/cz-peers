@@ -14,6 +14,7 @@ tailscale operator: `sudo tailscale set --operator=$USER` (the package's
 postinst does that for the desktop user).
 """
 import base64
+import fcntl
 import http.client
 import json
 import os
@@ -24,6 +25,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import termios
@@ -35,7 +37,7 @@ from datetime import datetime, timezone
 
 import qr
 
-VERSION = '1.2.1'
+VERSION = '1.3.0'
 SOCK = os.environ.get('CZ_TS_SOCKET', '/var/run/tailscale/tailscaled.sock')
 CONFIG_DIR = Path.home() / '.config/cz-peers'
 HOSTS_FILE = CONFIG_DIR / 'hosts.json'
@@ -47,6 +49,13 @@ DOWN_KEYS = ('DOWN', 'x', 'X', '.')
 OK_KEYS = ('ENTER', 'RIGHT', 'c', 'C')
 BACK_KEYS = ('ESC', 'LEFT', 'z', 'Z', 'BS', 'q')
 ME = os.environ.get('USER') or pwd.getpwuid(os.getuid()).pw_name
+# Gh0st OS (github.com/therezor/CardPuterZeroOS) runs Terminal=true apps in its own terminal, gh0st-term,
+# and every app in a sandbox. Its terminal opens a menu on Esc, so q quits there.
+GH0ST = os.environ.get('TERM_PROGRAM') == 'gh0st-term'
+# The most of gh0st-term's grid the 320x170 panel shows: Terminus 12 is 53x12 with the top bar, 53x14
+# without. A bigger grid is its Magnify mode, where the panel shows a part of it that follows the cursor.
+GH0ST_FIT = (53, 12)
+GH0ST_FIT_MAX = (53, 14)
 
 # ---------------------------------------------------------------- styling --
 WHITE, MUTED, DIM = (255, 255, 255), (167, 176, 187), (100, 108, 118)
@@ -207,28 +216,38 @@ def tailscale_installed():
 
 # ------------------------------------------------------------ framebuffer --
 class Overlay:
-    """Paints a picture straight onto the screen, over the launcher's terminal.
+    """Puts a QR code on screen, over white cells the view leaves for it.
 
-    The terminal's cells are 7x15 px, far too coarse for a QR code, so the
-    login view fills part of the terminal with white cells and this draws the
-    code on top of them in /dev/fb0 (the launcher's own framebuffer). The
-    launcher only repaints cells whose content changes, so the picture stays
-    while the text under it is unchanged; paint() is called again now and then
-    and puts it back if the launcher drew white cells over it, but leaves the
-    screen alone if anything else is showing there (screen saver, another page).
+    Stock launcher: the terminal's cells are 7x15 px, far too coarse for a QR
+    code, so this paints the code on top of the white cells in /dev/fb0 (the
+    launcher's own framebuffer). The launcher only repaints cells whose content
+    changes, so the picture stays while the text under it is unchanged;
+    paint() is called again now and then and puts it back if the launcher drew
+    white cells over it, but leaves the screen alone if anything else is
+    showing there (screen saver, another page). The framebuffer is opened for
+    each paint and closed again, never held.
+
+    Gh0st OS: gh0st-term draws nothing at all while a program in it has the
+    panel open (it looks for the panel's device in /proc/*/fd, and fb0 is the
+    panel), so the framebuffer is never touched there. The code goes out as a
+    Sixel image instead, which gh0st-term draws over the cells.
 
     Off when run over SSH (the device's screen is not what you are looking
     at); CZ_TS_FB=1 forces it on, CZ_TS_FB=0 off. CZ_TS_FB=test also paints
     over whatever is on screen (for testing outside the launcher's terminal).
     """
-    TERM_X, TERM_Y = 0, 20  # the terminal page sits under the launcher's 20 px top bar
-    CELL_W, CELL_H = 7, 15
+    TERM_X, TERM_Y = 0, 20  # the stock terminal page sits under the launcher's 20 px top bar
 
     def __init__(self):
-        self.fd = None
+        self.mode = None  # 'fb', 'sixel' or None
+        self.cell_w, self.cell_h = 7, 15
         mode = os.environ.get('CZ_TS_FB')
         self.force = mode == 'test'
         if mode == '0' or (mode not in ('1', 'test') and (os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'))):
+            return
+        if GH0ST:
+            self.mode = 'sixel'
+            self.cell_w, self.cell_h = term_cell((6, 12))
             return
         try:
             base = '/sys/class/graphics/fb0/'
@@ -238,32 +257,45 @@ class Overlay:
                 bpp = int(f.read())
             with open(base + 'stride') as f:
                 self.stride = int(f.read())
-            if bpp == 16:
-                self.fd = os.open('/dev/fb0', os.O_RDWR | os.O_CLOEXEC)
+            if bpp == 16 and os.access('/dev/fb0', os.R_OK | os.W_OK):
+                self.mode = 'fb'
         except (OSError, ValueError):
-            self.fd = None
+            self.mode = None
 
     @property
     def available(self):
-        return self.fd is not None
+        return self.mode is not None
+
+    def make(self, text, cols, rows):
+        """The QR code for text, to cover cols x rows cells: what paint() or the terminal takes."""
+        w, h = cols * self.cell_w, rows * self.cell_h
+        if self.mode == 'sixel':
+            return qr_sixel(text, w, h)
+        if self.mode == 'fb':
+            return qr_image(text, w, h)
+        return None
 
     @staticmethod
     def _whitish(pixel):
         return pixel >> 11 >= 28 and (pixel >> 5) & 63 >= 56 and pixel & 31 >= 28
 
     def paint(self, image):
-        """image = (col, row, [RGB565 bytes per pixel row]). Returns True if it is on screen."""
-        if self.fd is None or not image:
+        """Framebuffer mode. image = (col, row, [RGB565 bytes per pixel row]). Returns True if it is on screen."""
+        if self.mode != 'fb' or not image:
             return False
         col, row, rows = image
-        x, y = self.TERM_X + col * self.CELL_W, self.TERM_Y + row * self.CELL_H
+        x, y = self.TERM_X + col * self.cell_w, self.TERM_Y + row * self.cell_h
         if y + len(rows) > self.height or x + len(rows[0]) // 2 > self.width:
+            return False
+        try:
+            fd = os.open('/dev/fb0', os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
             return False
         try:
             stale = []
             for i, want in enumerate(rows):
                 offset = (y + i) * self.stride + x * 2
-                have = os.pread(self.fd, len(want), offset)
+                have = os.pread(fd, len(want), offset)
                 if have == want:
                     continue
                 want_px, have_px = memoryview(want).cast('H'), memoryview(have).cast('H')
@@ -271,14 +303,27 @@ class Overlay:
                     return False  # not our white cells: something else is on screen
                 stale.append((offset, want))
             for offset, want in stale:
-                os.pwrite(self.fd, want, offset)
+                os.pwrite(fd, want, offset)
             return True
         except OSError:
             return False
+        finally:
+            os.close(fd)
 
 
-def qr_image(text, width, height):
-    """Rows of RGB565 pixels with the QR code for text centred on white."""
+def term_cell(default):
+    """The terminal's cell in pixels, from the pty's pixel size (gh0st-term sets it), else default."""
+    try:
+        rows, cols, xp, yp = struct.unpack('HHHH', fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b'\0' * 8))
+        if rows and cols and xp and yp:
+            return xp // cols, yp // rows
+    except OSError:
+        pass
+    return default
+
+
+def qr_bitmap(text, width, height):
+    """Rows of booleans (True = dark): the QR code for text centred on white, or None."""
     try:
         code = qr.encode(text)
     except ValueError:
@@ -289,21 +334,54 @@ def qr_image(text, width, height):
         return None
     side = n * scale
     ox, oy = (width - side) // 2, (height - side) // 2
-    white, black = b'\xff\xff', b'\x00\x00'
-    blank = white * width
     rows = []
     for y in range(height):
+        line = [False] * width
         my = (y - oy) // scale
-        if y < oy or my >= n:
-            rows.append(blank)
-            continue
-        line = bytearray(blank)
-        for mx, dark in enumerate(code.modules[my]):
-            if dark:
-                start = (ox + mx * scale) * 2
-                line[start:start + 2 * scale] = black * scale
-        rows.append(bytes(line))
+        if y >= oy and my < n:
+            for mx, dark in enumerate(code.modules[my]):
+                if dark:
+                    start = ox + mx * scale
+                    line[start:start + scale] = [True] * scale
+        rows.append(line)
     return rows
+
+
+def qr_sixel(text, width, height):
+    """A Sixel image (DCS string) of width x height px with the QR code for text, or None."""
+    rows = qr_bitmap(text, width, height)
+    if rows is None:
+        return None
+
+    def rle(chars):
+        out, i = [], 0
+        while i < len(chars):
+            j = i
+            while j < len(chars) and chars[j] == chars[i]:
+                j += 1
+            out.append('!%d%s' % (j - i, chars[i]) if j - i > 3 else chars[i] * (j - i))
+            i = j
+        return ''.join(out)
+
+    bands = []
+    for top in range(0, height, 6):
+        band = rows[top:top + 6]
+        mask = (1 << len(band)) - 1
+        bits = [sum(1 << i for i, r in enumerate(band) if r[x]) for x in range(width)]
+        white = rle([chr(63 + (mask & ~b)) for b in bits])
+        black = rle([chr(63 + b) for b in bits])
+        bands.append('#0' + white + '$#1' + black)
+    return ('\x1bP0;1;0q"1;1;%d;%d#0;2;100;100;100#1;2;0;0;0' % (width, height)
+            + '-'.join(bands) + '\x1b\\')
+
+
+def qr_image(text, width, height):
+    """Rows of RGB565 pixels with the QR code for text centred on white."""
+    rows = qr_bitmap(text, width, height)
+    if rows is None:
+        return None
+    white, black = b'\xff\xff', b'\x00\x00'
+    return [b''.join(black if dark else white for dark in line) for line in rows]
 
 
 # ------------------------------------------------------------------ model --
@@ -383,6 +461,49 @@ SSH_DIR = Path(os.environ.get('CZ_TS_SSH_DIR') or Path.home() / '.ssh')
 KEY_NAMES = ('id_ed25519', 'id_ecdsa', 'id_rsa')  # the ones ssh offers by default
 CONFIG_BEGIN = '# >>> Peers (cz-peers): keys it installed on these devices >>>'
 CONFIG_END = '# <<< Peers (cz-peers) <<<'
+
+
+def _mounts():
+    """(mount point, filesystem type) of each mount this process sees."""
+    try:
+        with open('/proc/self/mountinfo') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        left, _, right = line.partition(' - ')
+        fields = left.split()
+        if len(fields) > 4 and right:
+            out.append((fields[4].replace('\\040', ' '), right.split()[0]))
+    return out
+
+
+def ssh_dir_hidden():
+    """True when ~/.ssh is an empty tmpfs of its own: Gh0st OS's sandbox hides it from apps. Keys and
+    known hosts are then not the user's, and what is written there is gone when the app closes."""
+    target = os.path.realpath(str(SSH_DIR))
+    return any(point == target and fs == 'tmpfs' for point, fs in _mounts())
+
+
+def sudo_blocked():
+    """True when this process can't gain privileges (no_new_privs, as in a bubblewrap sandbox): sudo fails."""
+    try:
+        with open('/proc/self/status') as f:
+            return any(line.split()[1:2] == ['1'] for line in f if line.startswith('NoNewPrivs:'))
+    except OSError:
+        return False
+
+
+SSH_HIDDEN = ssh_dir_hidden()
+SUDO_BLOCKED = sudo_blocked()
+SANDBOX_SSH = ('Gh0st OS runs Peers in a sandbox that hides ~/.ssh, so Peers can\'t use or keep an SSH key: '
+               'a key made here is gone when Peers closes. To use SSH keys, turn off Isolation for Peers in '
+               'Settings > Apps. ssh with a password works either way.')
+
+
+def sandbox_sudo(command):
+    return ('Gh0st OS runs Peers in a sandbox, where sudo does not work. Open Terminal and run:  ' + command)
 
 
 def find_key():
@@ -738,12 +859,25 @@ class Terminal:
             data = data[n:]
 
     @staticmethod
-    def size():
+    def grid():
         try:
             s = os.get_terminal_size(sys.stdout.fileno())
-            return max(s.columns, 20), max(s.lines, 6)
+            return s.columns, s.lines
         except OSError:
             return 45, 10
+
+    @staticmethod
+    def magnified():
+        """gh0st-term in Magnify: programs get a grid (80x24 by default) bigger than the panel shows."""
+        w, h = Terminal.grid()
+        return GH0ST and (w > GH0ST_FIT_MAX[0] or h > GH0ST_FIT_MAX[1])
+
+    @staticmethod
+    def size():
+        w, h = Terminal.grid()
+        if Terminal.magnified():  # lay out in the top left part, which the panel shows
+            w, h = min(w, GH0ST_FIT[0]), min(h, GH0ST_FIT[1])
+        return max(w, 20), max(h, 6)
 
     def read_keys(self):
         data = os.read(self.fd, 256)
@@ -890,7 +1024,7 @@ class HelpView(ScrollText):
         return [
             ('F / X', 'up / down (arrow keys work too)'),
             ('C / Enter', 'actions for the device'),
-            ('Z / Esc', 'back (Esc in the list quits)'),
+            ('Z', 'back (q in the list quits)') if GH0ST else ('Z / Esc', 'back (Esc in the list quits)'),
             ('s', 'SSH to the device'),
             ('k', 'install my SSH key on the device'),
             ('K', "this Cardputer's SSH key (QR code)"),
@@ -1090,7 +1224,7 @@ class LoginView(View):
             self.url = url
             self.image = None
             if url and self.app.overlay.available:
-                self.image = qr_image(url, self.QR_COLS * Overlay.CELL_W, 10 * Overlay.CELL_H)
+                self.image = self.app.overlay.make(url, self.QR_COLS, 10)
 
     def overlay_image(self):
         return (0, 0, self.image) if self.image else None
@@ -1166,9 +1300,12 @@ class KeyView(View):
         if self.found:
             self.kind, self.fingerprint = key_fingerprint(self.found[1])
             if self.app.overlay.available:
-                self.image = qr_image(self.found[1], self.QR_COLS * Overlay.CELL_W, 10 * Overlay.CELL_H)
+                self.image = self.app.overlay.make(self.found[1], self.QR_COLS, 10)
 
     def generate(self):
+        if SSH_HIDDEN:
+            self.app.push(NoticeView(self.app, 'SSH key', SANDBOX_SSH))
+            return
         try:
             make_key()
             self.app.flash('Made ~/.ssh/id_ed25519')
@@ -1180,6 +1317,11 @@ class KeyView(View):
         return (0, 0, self.image) if self.image and not self.as_text else None
 
     def render(self, w, h):
+        if not self.found and SSH_HIDDEN:
+            rows = [header('SSH key', '', w), Row()]
+            rows += [text_row(' ' + line, YELLOW) for line in wrap(SANDBOX_SSH, w - 2)]
+            rows = rows[:h - 1] + [Row()] * max(0, h - 1 - len(rows))
+            return rows + [footer([('Z', 'back')])]
         if not self.found:
             rows = [header('SSH key', '', w), Row()]
             rows += [text_row(' ' + line) for line in wrap(
@@ -1226,7 +1368,7 @@ class KeyView(View):
     def key(self, k):
         if k in BACK_KEYS:
             self.app.pop()
-        elif k in ('g', 'G') and not self.found:
+        elif k in ('g', 'G') and not self.found and not SSH_HIDDEN:
             self.generate()
         elif not self.found:
             return False
@@ -1301,6 +1443,24 @@ class ConfirmView(View):
             self.app.pop()
             self.on_yes()
         elif k in ('n', 'N', 'ESC', 'q'):
+            self.app.pop()
+        return True
+
+
+class NoticeView(View):
+    """A message with nothing to choose: any back key closes it."""
+    def __init__(self, app, title, message, colour=None):
+        super().__init__(app)
+        self.title, self.message, self.colour = title, message, colour or YELLOW
+
+    def render(self, w, h):
+        rows = [header(self.title, '', w), Row()]
+        rows += [text_row(' ' + line, self.colour) for line in wrap(self.message, w - 2)]
+        rows = rows[:h - 1] + [Row()] * max(0, h - 1 - len(rows))
+        return rows + [footer([('Z', 'back')])]
+
+    def key(self, k):
+        if k in BACK_KEYS or k in OK_KEYS:
             self.app.pop()
         return True
 
@@ -1617,6 +1777,7 @@ class App:
         self.refresh_event = threading.Event()
         self.overlay = Overlay()
         self.overlay_at = None
+        self.sixel_shown = None
         self.last_frame = None
         self.pending = []  # callables from worker threads, run on the main loop
 
@@ -1771,6 +1932,9 @@ class App:
     def install_key(self, node, user, port):
         """Log in once (with the device's password) and add this Cardputer's
         public key to the device's authorized_keys."""
+        if SSH_HIDDEN:
+            self.push(NoticeView(self, 'SSH key', SANDBOX_SSH))
+            return
         found = find_key()
         if not found:
             try:
@@ -1809,6 +1973,10 @@ class App:
             self.flash(str(err), RED, 6)
 
     def offer_operator_fix(self):
+        if SUDO_BLOCKED:
+            self.push(NoticeView(self, 'Permission', 'Tailscale only lets its operator change settings, and %s '
+                                 'is not it yet. ' % ME + sandbox_sudo('sudo tailscale set --operator=' + ME)))
+            return
         self.push(ConfirmView(
             self, 'Permission', 'Tailscale only lets its operator change settings, and %s is not it yet. '
             'Make %s the operator now? Runs: sudo tailscale set --operator=%s' % (ME, ME, ME),
@@ -1821,6 +1989,10 @@ class App:
         self.refresh_now()
 
     def install_tailscale(self):
+        if SUDO_BLOCKED:
+            self.push(NoticeView(self, 'Install Tailscale', sandbox_sudo(
+                'curl -fsSL https://tailscale.com/install.sh | sh  then  sudo tailscale set --operator=' + ME)))
+            return
         self.push(ConfirmView(
             self, 'Install Tailscale', 'Download and install Tailscale from tailscale.com (official '
             'install script, needs sudo and internet)? Then you can log in with a QR code.',
@@ -1929,6 +2101,8 @@ class App:
             # never write the bottom-right cell: some terminals scroll on it
             width = w - 1 if y == h - 1 else w
             out.append('\x1b[%d;1H' % (y + 1) + row.render(width))
+        if GH0ST:
+            out.append('\x1b[1;1H')  # Magnify follows the cursor: keep it on the part laid out
         frame = ''.join(out)
         # Unchanged frames are not resent, so the launcher does not repaint (and
         # wipe the QR overlay); it also saves work on this small CPU.
@@ -1941,6 +2115,8 @@ class App:
 
     def run(self):
         self.term.enter()
+        if Terminal.magnified():
+            self.flash('Text cut off? Esc, then Grid: Fit', YELLOW, 8)
         signal.signal(signal.SIGWINCH, lambda *_: (setattr(self.term, 'fresh', True), self.wake()))
         signal.signal(signal.SIGTERM, lambda *_: self.quit() or self.wake())
         threading.Thread(target=self._poller, daemon=True).start()
@@ -1955,6 +2131,14 @@ class App:
                 wrote = self.draw()
                 image = view.overlay_image() if hasattr(view, 'overlay_image') else None
                 now = time.monotonic()
+                if self.overlay.mode == 'sixel':
+                    # text written over the cells hides the image, so send it again after each frame;
+                    # DECSDM puts it at the top left and leaves the cursor where it is
+                    sixel = image[2] if image else None
+                    if sixel and (wrote or sixel is not self.sixel_shown):
+                        self.term.write('\x1b[?80h' + sixel + '\x1b[?80l')
+                    self.sixel_shown = sixel
+                    image = None
                 if image is None:
                     self.overlay_at = None
                 elif wrote or self.overlay_at is None:

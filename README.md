@@ -34,12 +34,28 @@ The package was called `cz-tailscale` up to 1.1.0; installing `cz-peers` replace
 The package makes the desktop user Tailscale's operator (`tailscale set --operator`), so the app
 can change settings without sudo.
 
+## Gh0st OS
+
+Peers also runs on [Gh0st OS](https://github.com/therezor/CardPuterZeroOS), in its terminal (gh0st-term):
+
+- Esc opens the terminal's own menu there, so `q` quits Peers and `Z` goes back.
+- In the terminal's Magnify mode (the default) Peers lays itself out in the part of the grid the
+  screen shows. For any text size, switch the terminal to Fit: Esc, then Grid.
+- Gh0st OS runs every app in a sandbox, which hides `~/.ssh` and blocks sudo. SSH with a password
+  works. To use SSH keys (`K`, `k`), turn off Isolation for Peers in Settings > Apps. Making the
+  desktop user Tailscale's operator, or installing Tailscale, then has to be done in Terminal; Peers
+  shows the command.
+
 ## How the QR code is shown
 
 The terminal's cells are 7x15 px, too coarse for a QR code. The login view fills the left part of
 the terminal with white cells, and the app draws the code on top of them in `/dev/fb0`. The
-launcher only repaints cells whose content changes, so the code stays on screen. `app/qr.py` is a
-small built-in QR encoder, so the package has no extra dependencies.
+launcher only repaints cells whose content changes, so the code stays on screen. The framebuffer
+is opened for each repaint and closed again.
+
+On Gh0st OS the app never opens the framebuffer: gh0st-term stops drawing while a program in it
+holds the screen open. The code is sent as a Sixel image, which gh0st-term draws over the white
+cells. `app/qr.py` is a small built-in QR encoder, so the package has no extra dependencies.
 
 ## Development
 
